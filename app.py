@@ -2,6 +2,8 @@ import os
 import tempfile
 import logging
 import time
+import gc
+import threading
 import re
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify, render_template, send_from_directory, make_response, g
@@ -72,9 +74,28 @@ limiter = Limiter(
 MODEL_PATH = os.getenv('MODEL_PATH', 'models/hydra-3.5.safetensors')
 DEVICE = os.getenv('DEVICE', 'cuda' if torch.cuda.is_available() else 'cpu')
 MAX_SEQ_LEN = int(os.getenv('MAX_SEQ_LEN', '1024'))
+if not 64 <= MAX_SEQ_LEN <= 2048:
+    raise ValueError('MAX_SEQ_LEN must be between 64 and 2048')
+INT8_HEAD = os.getenv('INT8_HEAD', 'false').lower() == 'true'
+if INT8_HEAD and DEVICE != 'cpu':
+    raise ValueError('INT8_HEAD requires DEVICE=cpu')
+# PyTorch caps OMP_NUM_THREADS at its physical-core estimate (14 under WSL on a 28-thread CPU).
+if os.getenv('OMP_NUM_THREADS'):
+    torch.set_num_threads(int(os.environ['OMP_NUM_THREADS']))
 PATCH_SIZE = 16
 DEFAULT_TOP_K = 200
 ALLOWED_TOP_K = {50, 75, 100, 150, 200, 300}
+HEAD_SCREEN_TAGS = int(os.getenv('HEAD_SCREEN_TAGS', '0'))
+if HEAD_SCREEN_TAGS and HEAD_SCREEN_TAGS < max(ALLOWED_TOP_K):
+    raise ValueError(f'HEAD_SCREEN_TAGS must be 0 or at least {max(ALLOWED_TOP_K)}')
+# Unload the model after this many minutes without a /predict request; it reloads on the next one. 0 keeps it loaded.
+IDLE_UNLOAD_MINUTES = float(os.getenv('IDLE_UNLOAD_MINUTES', '0'))
+if IDLE_UNLOAD_MINUTES < 0:
+    raise ValueError('IDLE_UNLOAD_MINUTES must be 0 or positive')
+# Reject uploads larger than this many pixels before decoding them. 0 disables the check.
+MAX_IMAGE_PIXELS = int(os.getenv('MAX_IMAGE_PIXELS', '0'))
+if MAX_IMAGE_PIXELS < 0:
+    raise ValueError('MAX_IMAGE_PIXELS must be 0 or positive')
 
 SAVE_UPLOADS = os.getenv('SAVE_UPLOADS', 'false').lower() == 'true'
 UPLOAD_DIR = os.getenv('UPLOAD_DIR', '/app/uploads')
@@ -236,21 +257,118 @@ startup_time = time.time()
 logger.info("🚀 e621tagger version: %s", APP_VERSION)
 logger.info("⚙️ Loading model on %s...", DEVICE)
 
-model = hydra_load_model(MODEL_PATH)
+def trim_heap():
+    try:
+        import ctypes
+        # Return freed heap to the OS (glibc only).
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
 
-if DEVICE == 'cpu':
-    model = model.float()
-    logger.info("🔧 Converted model to float32 for CPU inference")
-else:
-    model = model.to(dtype=torch.bfloat16, device=DEVICE)
+def load_serving_model():
+    loaded = hydra_load_model(MODEL_PATH)
+    loaded.image_config.max_seqlen = MAX_SEQ_LEN
 
-model.requires_grad_(False)
-model.eval()
+    if DEVICE == 'cpu':
+        loaded = loaded.float()
+        logger.info("🔧 Converted model to float32 for CPU inference")
+        if INT8_HEAD:
+            # shortcut: torch.ao dynamic quantization is deprecated; move to torchao if a future torch drops it.
+            from torch.ao.quantization import per_channel_dynamic_qconfig, quantize_dynamic
+            from hydra.glu import GLU
+
+            class _LinearGLU(torch.nn.Module):
+                # quantize_dynamic only replaces nn.Linear, so expose the fused GLU projection as one.
+                def __init__(self, glu):
+                    super().__init__()
+                    self.lin = torch.nn.Linear(glu.weight.shape[1], glu.weight.shape[0], bias=False)
+                    self.lin.weight = glu.weight
+                    self.act = glu._activation
+
+                def forward(self, x):
+                    x, gate = self.lin(x).chunk(2, dim=-1)
+                    return self.act(x) * gate
+
+            for name, module in list(loaded.attn_pool.named_modules()):
+                if isinstance(module, GLU):
+                    parent, _, child = name.rpartition('.')
+                    setattr(loaded.attn_pool.get_submodule(parent), child, _LinearGLU(module))
+            # oneDNN ran this head faster than x86/fbgemm on both CPUs tested: 30% on an AVX-VNNI Core i7, 14% on an AVX2-only EPYC Rome.
+            torch.backends.quantized.engine = 'onednn'
+            loaded.attn_pool = quantize_dynamic(loaded.attn_pool, {torch.nn.Linear: per_channel_dynamic_qconfig}, dtype=torch.qint8, inplace=True)
+            logger.info("🔧 Quantized the tag head to int8 (%s engine)", torch.backends.quantized.engine)
+    else:
+        loaded = loaded.to(dtype=torch.bfloat16, device=DEVICE)
+
+    loaded.requires_grad_(False)
+    loaded.eval()
+
+    # Each label's validation row is a view into the memory-mapped checkpoint, which keeps the ~1 GiB file mapped.
+    for label in loaded.labels:
+        if label.validation is not None:
+            label.validation = label.validation.clone()
+    trim_heap()
+
+    if HEAD_SCREEN_TAGS:
+        if HEAD_SCREEN_TAGS >= len(loaded.labels):
+            raise ValueError(f'HEAD_SCREEN_TAGS must be below the model\'s {len(loaded.labels)} tags')
+        pool, head_weight = loaded.attn_pool, loaded.head.weight
+
+        def screened_head(features, valid):
+            # Tag tokens never attend to each other, so in FP32 the mid-block gives the same scores for any subset.
+            # With the int8 head, dynamic activation scales shift kept-tag scores by up to about 0.01.
+            # Only the top HEAD_SCREEN_TAGS after the first block run it; the rest score 0.
+            mask = loaded._attn_mask(valid)
+            x, k, v = pool._forward_attn(features, mask)
+            x = x + pool.ff(x)
+            # shortcut: indexes image 0 only; /predict always sends one image per forward.
+            keep = torch.linalg.vecdot(x, head_weight)[0].topk(HEAD_SCREEN_TAGS).indices
+            x = x[:, keep]
+            for block in pool.mid_blocks:
+                x = block(x, k, v, mask)
+            out = torch.zeros(1, head_weight.shape[0], device=x.device)
+            out[:, keep] = torch.linalg.vecdot(x, head_weight[keep]).float().sigmoid()
+            return out
+
+        loaded.forward_head = screened_head
+        logger.info("🔧 Running the tag head's second block on the top %d tags", HEAD_SCREEN_TAGS)
+
+    return loaded
+
+model = load_serving_model()
+MODEL_NAME = model.name
 tag_list = [label.label for label in model.labels]
 logger.info("✅ Model loaded, %d tags", len(tag_list))
 
 elapsed = (time.time() - startup_time) * 1000
 logger.info("⏱️ Worker ready in %.0fms", elapsed)
+
+# Serializes inference with idle unloading, so the model can't be dropped mid-request.
+model_lock = threading.Lock()
+last_used = time.monotonic()
+
+def ensure_model_loaded():
+    """Call with model_lock held; reloads the model if it was unloaded while idle."""
+    global model, last_used
+    last_used = time.monotonic()
+    if model is None:
+        started = time.time()
+        model = load_serving_model()
+        logger.info("⚙️ Reloaded the model after idle unload in %.0fms", (time.time() - started) * 1000)
+
+def unload_when_idle():
+    global model
+    while True:
+        time.sleep(min(60, IDLE_UNLOAD_MINUTES * 15))
+        with model_lock:
+            if model is not None and time.monotonic() - last_used >= IDLE_UNLOAD_MINUTES * 60:
+                model = None
+                gc.collect()
+                trim_heap()
+                logger.info("💤 Unloaded the model after %g idle minutes", IDLE_UNLOAD_MINUTES)
+
+if IDLE_UNLOAD_MINUTES:
+    threading.Thread(target=unload_when_idle, name='idle-unload', daemon=True).start()
 
 def is_valid_image(file):
     try:
@@ -375,14 +493,16 @@ def service_worker():
 @app.route('/health')
 def health():
     try:
-        if model is None or tag_list is None or len(tag_list) == 0:
+        if not tag_list:
             logger.warning("⚠️ Health check: model not loaded (version %s)", APP_VERSION)
             return jsonify({'status': 'unhealthy', 'reason': 'model not loaded'}), 503
         if LOG_LEVEL == logging.DEBUG:
             logger.debug("✅ Health check ok (%d tags, version %s)", len(tag_list), APP_VERSION)
         return jsonify({
             'status': 'healthy',
-            'model': model.name,
+            'model': MODEL_NAME,
+            # False only while unloaded after IDLE_UNLOAD_MINUTES; the next /predict reloads it.
+            'model_loaded': model is not None,
             'tags_count': len(tag_list),
             'version': APP_VERSION
         }), 200
@@ -437,6 +557,14 @@ def predict():
         logger.warning("⚠️ %s: rejected invalid image '%s'", ip_id, filename)
         return jsonify({'error': 'Invalid or corrupted image file'}), 400
 
+    if MAX_IMAGE_PIXELS:
+        with Image.open(file) as image_header:
+            width, height = image_header.size
+        file.seek(0)
+        if width * height > MAX_IMAGE_PIXELS:
+            logger.warning("⚠️ %s: rejected %dx%d image '%s'", ip_id, width, height, filename)
+            return jsonify({'error': f'Image is {width}x{height} pixels; resize it to at most {MAX_IMAGE_PIXELS:,} pixels before uploading.'}), 413
+
     logger.info("📥 %s: uploading file '%s'", ip_id, filename)
 
     top_k_str = request.form.get('top_k', str(DEFAULT_TOP_K))
@@ -449,7 +577,9 @@ def predict():
 
     saved_path = None
     temp_path = None
+    model_lock.acquire()
     try:
+        ensure_model_loaded()
         if SAVE_UPLOADS:
             saved_path = save_upload(file, filename)
             if saved_path is None:
@@ -515,6 +645,7 @@ def predict():
         logger.error("❌ %s: error processing file '%s': %s", ip_id, filename, str(e))
         return jsonify({'error': 'Internal server error'}), 500
     finally:
+        model_lock.release()
         if temp_path is not None:
             os.unlink(temp_path)
 
