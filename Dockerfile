@@ -1,9 +1,9 @@
 FROM python:3.12-slim
 WORKDIR /app
 
-COPY requirements.txt .
+COPY pyproject.toml .
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+    python3 -c "import subprocess, sys, tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--extra-index-url', 'https://download.pytorch.org/whl/cpu', *deps])"
 
 RUN useradd --system app
 # The app only reads its files, so they stay root-owned; no chown layer duplicates the model.

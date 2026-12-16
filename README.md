@@ -19,7 +19,7 @@ Relative links to `..` only work inside a tagger-front checkout, where this repo
 | `hydra/_subcat.py` | Generated map from general tags to display subcategories. Don't edit it by hand. |
 | `test_app.py` | Unit tests. They use a fake model, so they don't need the weights. |
 | `Dockerfile`, `.dockerignore` | CPU container image |
-| `requirements.txt` | Python dependencies |
+| `pyproject.toml` | Python project metadata and dependencies |
 
 ## API
 
@@ -115,7 +115,7 @@ docker build -t tagger-hydra .
 docker run --rm -p 127.0.0.1:5000:5000 -e INT8_HEAD=true -e HEAD_SCREEN_TAGS=2000 tagger-hydra
 ```
 
-The image is based on `python:3.12-slim` and installs `requirements.txt` with the PyTorch CPU wheel index as an extra index. The model is copied into the image, and the app runs as the unprivileged user `app`. gunicorn binds `0.0.0.0:5000` inside the container with one worker and a 120-second timeout. `HEALTHCHECK` polls `/health` every 30 seconds. The image sets no environment variables, so every default in the table above applies. Set `USE_PROXY=true` if a proxy sits in front of it.
+The image is based on `python:3.12-slim` and installs dependencies from `pyproject.toml` with the PyTorch CPU wheel index as an extra index. The model is copied into the image, and the app runs as the unprivileged user `app`. gunicorn binds `0.0.0.0:5000` inside the container with one worker and a 120-second timeout. `HEALTHCHECK` polls `/health` every 30 seconds. The image sets no environment variables, so every default in the table above applies. Set `USE_PROXY=true` if a proxy sits in front of it.
 
 ## Tests
 
@@ -123,4 +123,4 @@ The image is based on `python:3.12-slim` and installs `requirements.txt` with th
 python -m unittest test_app
 ```
 
-Run this from the `backend` directory with a venv that has `requirements.txt` installed. The tests replace the model with a fake, so they need neither the weights nor much memory. They cover config validation and env parsing, the image preprocessing and grid size, lazy loading and `/health`, response shape and categories, `top_k` clamping, the format allowlist, the error statuses, the origin check, the rate limit, idle unload and reload, and the equivalence of screening and `LinearGLU` on a small random head.
+Run this from the `backend` directory with a venv that has `pyproject.toml` dependencies installed. The tests replace the model with a fake, so they need neither the weights nor much memory. They cover config validation and env parsing, the image preprocessing and grid size, lazy loading and `/health`, response shape and categories, `top_k` clamping, the format allowlist, the error statuses, the origin check, the rate limit, idle unload and reload, and the equivalence of screening and `LinearGLU` on a small random head.
